@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,6 +97,80 @@ func TestRunSubprocess(t *testing.T) {
 	}
 }
 
+func TestOverlappingVaultWriters(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	project := t.TempDir()
+	createTestVault(t, "fixture-passphrase", nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	startWriter := func(key string) func() (int, string, string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, executable, "-test.run=^TestRunSubprocessHelper$", "--", "add-writer", key)
+		cmd.Dir = project
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		input, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		output, err := cmd.StderrPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if cmd.ProcessState == nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		})
+		reader := bufio.NewReader(output)
+		line, err := reader.ReadString('\n')
+		if err != nil || line != "ready to add\n" {
+			t.Fatalf("writer %s did not reach its prompt: %q (%v)", key, line, err)
+		}
+		return func() (int, string, string) {
+			t.Helper()
+			if err := input.Close(); err != nil {
+				t.Fatal(err)
+			}
+			diagnostic, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = cmd.Wait()
+			if err == nil {
+				return 0, out.String(), string(diagnostic)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || ctx.Err() != nil {
+				t.Fatalf("writer %s: %v (context: %v); stderr = %q", key, err, ctx.Err(), diagnostic)
+			}
+			return exitErr.ExitCode(), out.String(), string(diagnostic)
+		}
+	}
+
+	finishWinner := startWriter("FIRST_KEY")
+	finishStale := startWriter("SECOND_KEY")
+	if code, out, diagnostic := finishWinner(); code != 0 || !strings.HasPrefix(out, "FIRST_KEY=kvn_") || !strings.Contains(diagnostic, "Secret saved.") {
+		t.Fatalf("first writer: exit=%d stdout=%q stderr=%q", code, out, diagnostic)
+	}
+	if code, out, diagnostic := finishStale(); code != 1 || out != "" || !strings.Contains(diagnostic, "nothing was saved; retry the command") {
+		t.Fatalf("stale writer: exit=%d stdout=%q stderr=%q", code, out, diagnostic)
+	}
+	live := decryptTestVault(t, "fixture-passphrase")
+	if len(live.Credentials) != 1 || live.Credentials[0].EnvKey != "FIRST_KEY" {
+		t.Fatal("live vault does not contain exactly the winning credential")
+	}
+}
+
 // The test binary can act as either kenv or the child, with no shell in between.
 func TestRunSubprocessHelper(t *testing.T) {
 	separator := slices.Index(os.Args, "--")
@@ -106,6 +183,16 @@ func TestRunSubprocessHelper(t *testing.T) {
 		// Stub only the terminal prompt; exercise real vault reads and decryption.
 		promptPassphrase = func(string) (string, error) { return "fixture-passphrase", nil }
 		os.Args = append(os.Args[:1], args[1:]...)
+		main()
+	case len(args) == 2 && args[0] == "add-writer":
+		promptPassphrase = func(string) (string, error) { return "fixture-passphrase", nil }
+		confirmScopeFunc = func(vault.Scope) (bool, error) { return true, nil }
+		promptSecretValue = func(string) (string, error) {
+			fmt.Fprintln(os.Stderr, "ready to add")
+			_, err := io.Copy(io.Discard, os.Stdin)
+			return "fixture-value", err
+		}
+		os.Args = append(os.Args[:1], "add", args[1])
 		main()
 	case len(args) >= 2 && args[0] == "child":
 		switch args[1] {

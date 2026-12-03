@@ -306,12 +306,8 @@ func TestRunBackupRestoreRestoresSelectedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncryptVault(second) error = %v", err)
 	}
-	if err := vault.SaveCiphertext(firstCiphertext); err != nil {
-		t.Fatalf("SaveCiphertext(first) error = %v", err)
-	}
-	if err := vault.SaveCiphertext(secondCiphertext); err != nil {
-		t.Fatalf("SaveCiphertext(second) error = %v", err)
-	}
+	saveTestCiphertext(t, firstCiphertext)
+	saveTestCiphertext(t, secondCiphertext)
 	snapshots, err := vault.ListBackupSnapshots()
 	if err != nil {
 		t.Fatalf("ListBackupSnapshots() error = %v", err)
@@ -368,9 +364,7 @@ func TestRunBackupRestoreStopsBeforeSelectionWhenPassphraseFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncryptVault() error = %v", err)
 	}
-	if err := vault.SaveCiphertext(ciphertext); err != nil {
-		t.Fatalf("SaveCiphertext() error = %v", err)
-	}
+	saveTestCiphertext(t, ciphertext)
 
 	callOrder := []string{}
 	var stderrBuf bytes.Buffer
@@ -458,6 +452,201 @@ func TestRunBackupRestoreFailsWhenNoBackupsExist(t *testing.T) {
 	}
 	if !strings.Contains(stderrBuf.String(), "no backups available") {
 		t.Fatalf("stderr = %q, want no-backups error", stderrBuf.String())
+	}
+}
+
+func TestVaultMutationsRejectStaleRevision(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func([]string) int
+	}{
+		{"init", runInit},
+		{"passwd", runPassphrase},
+		{"restore", runBackupRestore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			if tc.name != "init" {
+				createTestVault(t, "fixture-passphrase", nil)
+			}
+			var winner []byte
+			commitWhilePrompting := func() {
+				createTestVault(t, "fixture-passphrase", nil)
+				var err error
+				winner, err = vault.LoadCiphertext()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out, diagnostic bytes.Buffer
+			defer stubCLIEnv(t, cliStubOptions{
+				stdout:           &out,
+				stderr:           &diagnostic,
+				promptPassphrase: func(string) (string, error) { return "fixture-passphrase", nil },
+				promptPassphraseTwice: func(string, string) (string, error) {
+					commitWhilePrompting()
+					return "replacement-passphrase", nil
+				},
+				promptBackupSelection: func(snapshots []vault.BackupSnapshot) (vault.BackupSnapshot, error) {
+					commitWhilePrompting()
+					return snapshots[0], nil
+				},
+			})()
+
+			if code := tc.run(nil); code != 1 || out.Len() != 0 || !strings.Contains(diagnostic.String(), "nothing was saved; retry the command") {
+				t.Fatalf("exit=%d stdout=%q stderr=%q, want stale vault rejection", code, &out, &diagnostic)
+			}
+			live, err := vault.LoadCiphertext()
+			if err != nil || len(winner) == 0 || !bytes.Equal(live, winner) {
+				t.Fatalf("competing commit was not preserved: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunAddReturnsPlaceholderAfterBackupFailure(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	createTestVault(t, "fixture-passphrase", nil)
+	blockLatestBackupMarker(t)
+
+	var out, diagnostic bytes.Buffer
+	defer stubCLIEnv(t, cliStubOptions{
+		stdout:           &out,
+		stderr:           &diagnostic,
+		promptPassphrase: func(string) (string, error) { return "fixture-passphrase", nil },
+		promptSecret:     func(string) (string, error) { return "fixture-value", nil },
+		confirmScope:     func(vault.Scope) (bool, error) { return true, nil },
+		detectScope: func(string) (vault.Scope, error) {
+			return vault.Scope{ID: "local:fixture", Label: "fixture", Path: "/fixture"}, nil
+		},
+	})()
+
+	if code := runAdd([]string{"FIXTURE_KEY"}); code != 0 || !strings.Contains(diagnostic.String(), "warning: vault saved, but backup maintenance failed") {
+		t.Fatalf("exit=%d stderr=%q, want successful add with warning", code, &diagnostic)
+	}
+	live := decryptTestVault(t, "fixture-passphrase")
+	if len(live.Credentials) != 1 || live.Credentials[0].EnvKey != "FIXTURE_KEY" || out.String() != "FIXTURE_KEY="+live.Credentials[0].Placeholder+"\n" {
+		t.Fatalf("stdout = %q, want the saved credential's placeholder", &out)
+	}
+}
+
+func TestRunPassphraseReportsCommitOutcome(t *testing.T) {
+	for _, afterReplacement := range []bool{false, true} {
+		name := "before replacement"
+		if afterReplacement {
+			name = "after replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			createTestVault(t, "old-fixture-passphrase", nil)
+			blockBackupMaintenance(t, afterReplacement)
+
+			var out, diagnostic bytes.Buffer
+			defer stubCLIEnv(t, cliStubOptions{
+				stdout:                &out,
+				stderr:                &diagnostic,
+				promptPassphrase:      func(string) (string, error) { return "old-fixture-passphrase", nil },
+				promptPassphraseTwice: func(string, string) (string, error) { return "new-fixture-passphrase", nil },
+			})()
+
+			code := runPassphrase(nil)
+			checkCommitOutcome(t, afterReplacement, code, out.String(), diagnostic.String(), "passphrase updated\n")
+			valid, invalid := "old-fixture-passphrase", "new-fixture-passphrase"
+			if afterReplacement {
+				valid, invalid = invalid, valid
+			}
+			decryptTestVault(t, valid)
+			ciphertext, err := vault.LoadCiphertext()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := vault.DecryptVault(ciphertext, invalid); err == nil {
+				t.Fatal("vault accepted the wrong passphrase for the commit outcome")
+			}
+		})
+	}
+}
+
+func TestRunBackupRestoreReportsCommitOutcome(t *testing.T) {
+	for _, afterReplacement := range []bool{false, true} {
+		name := "before replacement"
+		if afterReplacement {
+			name = "after replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			createTestVault(t, "fixture-passphrase", nil)
+			snapshots, err := vault.ListBackupSnapshots()
+			if err != nil || len(snapshots) != 1 {
+				t.Fatalf("ListBackupSnapshots() = %d snapshots, %v; want one backup", len(snapshots), err)
+			}
+			target := snapshots[0]
+			createTestVault(t, "fixture-passphrase", []vault.Credential{
+				testCredential("local:fixture", "fixture", "/fixture", "FIXTURE_KEY", "kvn_aaaaaaaaaaaaaaaaaaaa", "fixture-value"),
+			})
+
+			var out, diagnostic bytes.Buffer
+			defer stubCLIEnv(t, cliStubOptions{
+				stdout:           &out,
+				stderr:           &diagnostic,
+				promptPassphrase: func(string) (string, error) { return "fixture-passphrase", nil },
+				promptBackupSelection: func([]vault.BackupSnapshot) (vault.BackupSnapshot, error) {
+					blockBackupMaintenance(t, afterReplacement)
+					return target, nil
+				},
+			})()
+
+			code := runBackupRestore(nil)
+			checkCommitOutcome(t, afterReplacement, code, out.String(), diagnostic.String(), "restored "+target.Name+"\n")
+			want := 1
+			if afterReplacement {
+				want = 0
+			}
+			live := decryptTestVault(t, "fixture-passphrase")
+			if len(live.Credentials) != want {
+				t.Fatalf("live vault has %d credentials, want %d", len(live.Credentials), want)
+			}
+		})
+	}
+}
+
+func blockBackupMaintenance(t *testing.T, afterReplacement bool) {
+	t.Helper()
+	if afterReplacement {
+		blockLatestBackupMarker(t)
+		return
+	}
+	dir, err := vault.BackupDirPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func blockLatestBackupMarker(t *testing.T) {
+	t.Helper()
+	marker, err := vault.LatestBackupMarkerPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(marker, marker+"-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(marker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkCommitOutcome(t *testing.T, afterReplacement bool, code int, out, diagnostic, success string) {
+	t.Helper()
+	wantCode, wantOut, wantDiagnostic := 1, "", "vault not saved:"
+	if afterReplacement {
+		wantCode, wantOut, wantDiagnostic = 0, success, "warning: vault saved, but backup maintenance failed"
+	}
+	if code != wantCode || out != wantOut || !strings.Contains(diagnostic, wantDiagnostic) {
+		t.Fatalf("exit=%d stdout=%q stderr=%q; want exit=%d stdout=%q stderr containing %q", code, out, diagnostic, wantCode, wantOut, wantDiagnostic)
 	}
 }
 
@@ -569,8 +758,18 @@ func createTestVault(t *testing.T, passphrase string, credentials []vault.Creden
 	if err != nil {
 		t.Fatalf("EncryptVault() error = %v", err)
 	}
-	if err := vault.SaveCiphertext(encrypted); err != nil {
-		t.Fatalf("SaveCiphertext() error = %v", err)
+	saveTestCiphertext(t, encrypted)
+}
+
+func saveTestCiphertext(t *testing.T, ciphertext []byte) {
+	t.Helper()
+	revision, err := vault.ObserveRevision()
+	if err != nil {
+		t.Fatalf("ObserveRevision() error = %v", err)
+	}
+	result, err := vault.SaveCiphertext(ciphertext, revision)
+	if err != nil || result.Warning != nil {
+		t.Fatalf("SaveCiphertext() error = %v, warning = %v", err, result.Warning)
 	}
 }
 
