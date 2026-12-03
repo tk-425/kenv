@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/tk-425/kenv/internal/envkey"
 	"github.com/tk-425/kenv/internal/vault"
 )
 
@@ -85,7 +86,7 @@ func Parse(path, content string) (File, error) {
 		if err != nil {
 			return File{}, syntaxError(path, lineNo, err.Error())
 		}
-		if !isValidKey(key) {
+		if !envkey.Valid(key) {
 			return File{}, syntaxError(path, lineNo, fmt.Sprintf("%s %q", errInvalidKey.Error(), key))
 		}
 		if firstLine, exists := seenKeys[key]; exists {
@@ -219,30 +220,6 @@ func looksLikePlaintextSecretKey(key string) bool {
 	}
 
 	return false
-}
-
-func isValidKey(key string) bool {
-	for i, r := range key {
-		if i == 0 {
-			if !(r == '_' || isASCIILetter(r)) {
-				return false
-			}
-			continue
-		}
-		if !(r == '_' || isASCIILetter(r) || isASCIIDigit(r)) {
-			return false
-		}
-	}
-
-	return key != ""
-}
-
-func isASCIILetter(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
-}
-
-func isASCIIDigit(r rune) bool {
-	return r >= '0' && r <= '9'
 }
 
 func isUnsupportedExport(line string) bool {

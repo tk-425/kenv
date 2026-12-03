@@ -1,0 +1,127 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/tk-425/kenv/internal/vault"
+)
+
+func TestRunSubprocess(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	project := t.TempDir()
+	t.Setenv("HOME", home)
+	const placeholder = "kvn_aaaaaaaaaaaaaaaaaaaa"
+	createTestVault(t, "fixture-passphrase", []vault.Credential{{
+		ScopeID: "local:fixture", ScopeLabel: "fixture", ScopePath: project,
+		EnvKey: "RESOLVED", Placeholder: placeholder, Secret: "from-vault",
+	}})
+	if err := os.WriteFile(filepath.Join(project, ".env"), []byte("OVERLAY=from-file\nRESOLVED="+placeholder+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, "empty.env"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	child := []string{executable, "-test.run=^TestRunSubprocessHelper$", "--", "child"}
+	childArgs := []string{"--help", "-h", "--env", "two words", "", "--"}
+	cases := []struct {
+		name       string
+		launcher   []string
+		childArgs  []string
+		wantStdout string
+		wantStderr string
+		wantExit   int
+	}{
+		{
+			name: "argument forwarding", launcher: []string{"--env", "empty.env", "--"},
+			childArgs: append([]string{"args"}, childArgs...), wantStdout: fmt.Sprintf("%q\n", childArgs),
+		},
+		{
+			name: "separator cannot be env path", launcher: []string{"--env", "--", "--"}, childArgs: []string{"args"},
+			wantStderr: "Usage:\n  kenv run [--inherit-env] [--env <file>] -- <command...>\n", wantExit: 2,
+		},
+		{
+			name: "default environment", launcher: []string{"--"}, childArgs: []string{"env"},
+			wantStdout: "PARENT_ONLY=\"\" (false)\nOVERLAY=\"from-file\" (true)\nRESOLVED=\"from-vault\" (true)\n",
+		},
+		{
+			name: "inherited environment", launcher: []string{"--inherit-env", "--"}, childArgs: []string{"env"},
+			wantStdout: "PARENT_ONLY=\"from-parent\" (true)\nOVERLAY=\"from-file\" (true)\nRESOLVED=\"from-vault\" (true)\n",
+		},
+		{
+			name: "exit status", launcher: []string{"--env", "empty.env", "--"}, childArgs: []string{"exit"},
+			wantStderr: "child stderr\n", wantExit: 23,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			args := []string{"-test.run=^TestRunSubprocessHelper$", "--", "launcher", "run"}
+			args = append(args, tc.launcher...)
+			args = append(args, child...)
+			args = append(args, tc.childArgs...)
+			cmd := exec.CommandContext(ctx, executable, args...)
+			cmd.Dir = project
+			cmd.Env = append(os.Environ(), "PARENT_ONLY=from-parent", "OVERLAY=from-parent", "RESOLVED=from-parent")
+			var gotStdout, gotStderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &gotStdout, &gotStderr
+			code := 0
+			if err := cmd.Run(); err != nil {
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || ctx.Err() != nil {
+					t.Fatalf("run launcher: %v (context: %v); stderr = %q", err, ctx.Err(), gotStderr.String())
+				}
+				code = exitErr.ExitCode()
+			}
+			if code != tc.wantExit || gotStdout.String() != tc.wantStdout || gotStderr.String() != tc.wantStderr {
+				t.Fatalf("exit=%d stdout=%q stderr=%q; want exit=%d stdout=%q stderr=%q", code, gotStdout.String(), gotStderr.String(), tc.wantExit, tc.wantStdout, tc.wantStderr)
+			}
+		})
+	}
+}
+
+// The test binary can act as either kenv or the child, with no shell in between.
+func TestRunSubprocessHelper(t *testing.T) {
+	separator := slices.Index(os.Args, "--")
+	if separator < 0 {
+		return
+	}
+	args := os.Args[separator+1:]
+	switch {
+	case len(args) >= 1 && args[0] == "launcher":
+		// Stub only the terminal prompt; exercise real vault reads and decryption.
+		promptPassphrase = func(string) (string, error) { return "fixture-passphrase", nil }
+		os.Args = append(os.Args[:1], args[1:]...)
+		main()
+	case len(args) >= 2 && args[0] == "child":
+		switch args[1] {
+		case "args":
+			fmt.Printf("%q\n", args[2:])
+			os.Exit(0)
+		case "env":
+			for _, key := range []string{"PARENT_ONLY", "OVERLAY", "RESOLVED"} {
+				value, exists := os.LookupEnv(key)
+				fmt.Printf("%s=%q (%t)\n", key, value, exists)
+			}
+			os.Exit(0)
+		case "exit":
+			fmt.Fprintln(os.Stderr, "child stderr")
+			os.Exit(23)
+		}
+	}
+	t.Fatalf("unknown subprocess arguments: %q", args)
+}
