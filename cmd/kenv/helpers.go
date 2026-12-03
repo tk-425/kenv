@@ -53,32 +53,47 @@ func wantsHelp(args []string) bool {
 	return false
 }
 
-func loadUnlockedVault() (vault.Vault, string, error) {
+func loadUnlockedVault() (vault.Vault, string, vault.Revision, error) {
 	ciphertext, err := loadVaultCiphertext()
 	if err != nil {
-		return vault.Vault{}, "", err
+		return vault.Vault{}, "", vault.Revision{}, err
 	}
 
 	passphrase, err := promptPassphrase("Vault passphrase: ")
 	if err != nil {
-		return vault.Vault{}, "", err
+		return vault.Vault{}, "", vault.Revision{}, err
 	}
 
 	decrypted, err := decryptVaultData(ciphertext, passphrase)
 	if err != nil {
-		return vault.Vault{}, "", err
+		return vault.Vault{}, "", vault.Revision{}, err
 	}
 
-	return decrypted, passphrase, nil
+	return decrypted, passphrase, vault.CiphertextRevision(ciphertext), nil
 }
 
-func saveVault(v vault.Vault, passphrase string) error {
+func saveVault(v vault.Vault, passphrase string, expected vault.Revision) (vault.CommitResult, error) {
 	ciphertext, err := encryptVaultData(v, passphrase)
 	if err != nil {
-		return err
+		return vault.CommitResult{}, err
 	}
 
-	return saveVaultCiphertext(ciphertext)
+	return saveVaultCiphertext(ciphertext, expected)
+}
+
+func reportVaultCommit(result vault.CommitResult, err error) bool {
+	if err != nil {
+		if errors.Is(err, vault.ErrVaultChanged) {
+			printCommandError(err)
+		} else {
+			fmt.Fprintf(stderr, "vault not saved: %s\n", formatCommandError(err))
+		}
+		return false
+	}
+	if result.Warning != nil {
+		fmt.Fprintf(stderr, "warning: %s\n", result.Warning)
+	}
+	return true
 }
 
 func detectCurrentScope() (vault.Scope, error) {

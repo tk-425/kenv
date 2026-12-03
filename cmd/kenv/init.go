@@ -32,18 +32,7 @@ func runInit(args []string) int {
 		Credentials: []vault.Credential{},
 	}
 
-	if err := saveVault(emptyVault, passphrase); err != nil {
-		printCommandError(err)
-		return 1
-	}
-
-	ciphertext, err := loadVaultCiphertext()
-	if err != nil {
-		printCommandError(err)
-		return 1
-	}
-	if _, err := decryptVaultData(ciphertext, passphrase); err != nil {
-		printCommandError(err)
+	if !reportVaultCommit(saveVault(emptyVault, passphrase, vault.Revision{})) {
 		return 1
 	}
 

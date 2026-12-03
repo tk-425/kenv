@@ -34,6 +34,12 @@ func runBackupRestore(args []string) int {
 		return 2
 	}
 
+	revision, err := vault.ObserveRevision()
+	if err != nil {
+		printCommandError(err)
+		return 1
+	}
+
 	snapshots, err := listBackupSnapshots()
 	if err != nil {
 		printCommandError(err)
@@ -54,8 +60,7 @@ func runBackupRestore(args []string) int {
 		printCommandError(err)
 		return 1
 	}
-	if err := vault.RestoreBackupSnapshot(selected, passphrase); err != nil {
-		printCommandError(err)
+	if !reportVaultCommit(vault.RestoreBackupSnapshot(selected, passphrase, revision)) {
 		return 1
 	}
 

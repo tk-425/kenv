@@ -16,7 +16,7 @@ func runRemove(args []string) int {
 		return 2
 	}
 
-	v, passphrase, err := loadUnlockedVault()
+	v, passphrase, revision, err := loadUnlockedVault()
 	if err != nil {
 		printCommandError(err)
 		return 1
@@ -46,8 +46,7 @@ func runRemove(args []string) int {
 		return 1
 	}
 
-	if err := saveVault(v, passphrase); err != nil {
-		printCommandError(err)
+	if !reportVaultCommit(saveVault(v, passphrase, revision)) {
 		return 1
 	}
 

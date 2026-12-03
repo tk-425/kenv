@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -46,9 +48,7 @@ func TestSaveCiphertextCreatesSecureVaultArtifacts(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
 	ciphertext := []byte("ciphertext-data")
-	if err := SaveCiphertext(ciphertext); err != nil {
-		t.Fatalf("SaveCiphertext() error = %v", err)
-	}
+	mustSaveCiphertext(t, ciphertext)
 
 	dir, err := VaultDirPath()
 	if err != nil {
@@ -87,12 +87,8 @@ func TestSaveCiphertextCreatesSecureVaultArtifacts(t *testing.T) {
 func TestSaveCiphertextOverwritesExistingVaultAtomically(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
-	if err := SaveCiphertext([]byte("first")); err != nil {
-		t.Fatalf("SaveCiphertext(first) error = %v", err)
-	}
-	if err := SaveCiphertext([]byte("second")); err != nil {
-		t.Fatalf("SaveCiphertext(second) error = %v", err)
-	}
+	mustSaveCiphertext(t, []byte("first"))
+	mustSaveCiphertext(t, []byte("second"))
 
 	got, err := LoadCiphertext()
 	if err != nil {
@@ -117,7 +113,7 @@ func TestSaveCiphertextRejectsSymlinkedVaultDirectory(t *testing.T) {
 		t.Fatalf("Symlink(%q, %q) error = %v", target, link, err)
 	}
 
-	err := SaveCiphertext([]byte("ciphertext"))
+	_, err := SaveCiphertext([]byte("ciphertext"), Revision{})
 	if !errors.Is(err, ErrUnsafePath) {
 		t.Fatalf("SaveCiphertext() error = %v, want ErrUnsafePath", err)
 	}
@@ -132,7 +128,7 @@ func TestSaveCiphertextRejectsInsecureVaultDirectoryPermissions(t *testing.T) {
 		t.Fatalf("Mkdir(%q) error = %v", dir, err)
 	}
 
-	err := SaveCiphertext([]byte("ciphertext"))
+	_, err := SaveCiphertext([]byte("ciphertext"), Revision{})
 	if !errors.Is(err, ErrInsecurePermissions) {
 		t.Fatalf("SaveCiphertext() error = %v, want ErrInsecurePermissions", err)
 	}
@@ -188,9 +184,7 @@ func TestSaveCiphertextCreatesPostBackupOnFirstWrite(t *testing.T) {
 	reset := stubBackupNow(t, time.Date(2026, 3, 28, 12, 0, 0, 0, time.UTC))
 	defer reset()
 
-	if err := SaveCiphertext([]byte("ciphertext")); err != nil {
-		t.Fatalf("SaveCiphertext() error = %v", err)
-	}
+	mustSaveCiphertext(t, []byte("ciphertext"))
 
 	snapshots, err := ListBackupSnapshots()
 	if err != nil {
@@ -228,12 +222,8 @@ func TestSaveCiphertextCreatesPreAndPostBackupsOnOverwrite(t *testing.T) {
 	)
 	defer reset()
 
-	if err := SaveCiphertext([]byte("first")); err != nil {
-		t.Fatalf("SaveCiphertext(first) error = %v", err)
-	}
-	if err := SaveCiphertext([]byte("second")); err != nil {
-		t.Fatalf("SaveCiphertext(second) error = %v", err)
-	}
+	mustSaveCiphertext(t, []byte("first"))
+	mustSaveCiphertext(t, []byte("second"))
 
 	snapshots, err := ListBackupSnapshots()
 	if err != nil {
@@ -267,9 +257,7 @@ func TestSaveCiphertextPrunesOldBackups(t *testing.T) {
 	defer reset()
 
 	for i := 0; i < 12; i++ {
-		if err := SaveCiphertext([]byte{byte('a' + i)}); err != nil {
-			t.Fatalf("SaveCiphertext(%d) error = %v", i, err)
-		}
+		mustSaveCiphertext(t, []byte{byte('a' + i)})
 	}
 
 	snapshots, err := ListBackupSnapshots()
@@ -299,7 +287,7 @@ func TestSaveCiphertextFailsWhenBackupDirIsInsecure(t *testing.T) {
 		t.Fatalf("Mkdir(backups) error = %v", err)
 	}
 
-	err := SaveCiphertext([]byte("ciphertext"))
+	_, err := SaveCiphertext([]byte("ciphertext"), Revision{})
 	if !errors.Is(err, ErrInsecurePermissions) {
 		t.Fatalf("SaveCiphertext() error = %v, want ErrInsecurePermissions", err)
 	}
@@ -325,12 +313,8 @@ func TestRestoreBackupSnapshotWorksWithoutLiveVault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncryptVault(second) error = %v", err)
 	}
-	if err := SaveCiphertext(firstCiphertext); err != nil {
-		t.Fatalf("SaveCiphertext(first) error = %v", err)
-	}
-	if err := SaveCiphertext(secondCiphertext); err != nil {
-		t.Fatalf("SaveCiphertext(second) error = %v", err)
-	}
+	mustSaveCiphertext(t, firstCiphertext)
+	mustSaveCiphertext(t, secondCiphertext)
 
 	snapshots, err := ListBackupSnapshots()
 	if err != nil {
@@ -355,8 +339,8 @@ func TestRestoreBackupSnapshotWorksWithoutLiveVault(t *testing.T) {
 		t.Fatalf("Remove(%q) error = %v", livePath, err)
 	}
 
-	if err := RestoreBackupSnapshot(target, "passphrase"); err != nil {
-		t.Fatalf("RestoreBackupSnapshot() error = %v", err)
+	if result, err := RestoreBackupSnapshot(target, "passphrase", Revision{}); err != nil || result.Warning != nil {
+		t.Fatalf("RestoreBackupSnapshot() error = %v, warning = %v", err, result.Warning)
 	}
 	got, err := LoadCiphertext()
 	if err != nil {
@@ -372,9 +356,7 @@ func TestRestoreBackupSnapshotRejectsInvalidSnapshot(t *testing.T) {
 	reset := stubBackupNow(t, time.Date(2026, 3, 28, 12, 0, 0, 0, time.UTC))
 	defer reset()
 
-	if err := SaveCiphertext([]byte("ciphertext")); err != nil {
-		t.Fatalf("SaveCiphertext() error = %v", err)
-	}
+	mustSaveCiphertext(t, []byte("ciphertext"))
 	snapshots, err := ListBackupSnapshots()
 	if err != nil {
 		t.Fatalf("ListBackupSnapshots() error = %v", err)
@@ -383,7 +365,7 @@ func TestRestoreBackupSnapshotRejectsInvalidSnapshot(t *testing.T) {
 		t.Fatalf("WriteFile(%q) error = %v", snapshots[0].Path, err)
 	}
 
-	if err := RestoreBackupSnapshot(snapshots[0], "passphrase"); err == nil {
+	if _, err := RestoreBackupSnapshot(snapshots[0], "passphrase", CiphertextRevision([]byte("ciphertext"))); err == nil {
 		t.Fatal("RestoreBackupSnapshot() error = nil, want error")
 	}
 }
@@ -409,12 +391,8 @@ func TestRestoreBackupSnapshotCreatesEmergencySnapshotWhenLiveVaultExists(t *tes
 	if err != nil {
 		t.Fatalf("EncryptVault(second) error = %v", err)
 	}
-	if err := SaveCiphertext(firstCiphertext); err != nil {
-		t.Fatalf("SaveCiphertext(first) error = %v", err)
-	}
-	if err := SaveCiphertext(secondCiphertext); err != nil {
-		t.Fatalf("SaveCiphertext(second) error = %v", err)
-	}
+	mustSaveCiphertext(t, firstCiphertext)
+	mustSaveCiphertext(t, secondCiphertext)
 
 	snapshots, err := ListBackupSnapshots()
 	if err != nil {
@@ -423,8 +401,8 @@ func TestRestoreBackupSnapshotCreatesEmergencySnapshotWhenLiveVaultExists(t *tes
 	before := len(snapshots)
 	target := snapshots[len(snapshots)-1]
 
-	if err := RestoreBackupSnapshot(target, "passphrase"); err != nil {
-		t.Fatalf("RestoreBackupSnapshot() error = %v", err)
+	if result, err := RestoreBackupSnapshot(target, "passphrase", CiphertextRevision(secondCiphertext)); err != nil || result.Warning != nil {
+		t.Fatalf("RestoreBackupSnapshot() error = %v, warning = %v", err, result.Warning)
 	}
 	afterSnapshots, err := ListBackupSnapshots()
 	if err != nil {
@@ -432,6 +410,63 @@ func TestRestoreBackupSnapshotCreatesEmergencySnapshotWhenLiveVaultExists(t *tes
 	}
 	if len(afterSnapshots) <= before {
 		t.Fatalf("len(afterSnapshots) = %d, want > %d", len(afterSnapshots), before)
+	}
+}
+
+func TestCommitHoldsLockThroughBackupMaintenance(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	mustSaveCiphertext(t, []byte("original"))
+	dir, err := VaultDirPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	var contention error
+	originalSync := syncLiveVaultDir
+	syncLiveVaultDir = func(dir string) error {
+		// This is after the rename, before we finalize the new backup.
+		contention = syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		return originalSync(dir)
+	}
+	defer func() { syncLiveVaultDir = originalSync }()
+	mustSaveCiphertext(t, []byte("updated"))
+	if !errors.Is(contention, syscall.EWOULDBLOCK) {
+		t.Fatalf("competing lock while committing = %v, want EWOULDBLOCK", contention)
+	}
+	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("competing lock after commit = %v", err)
+	}
+}
+
+func TestCommitReportsUncertainDurabilityAfterReplacement(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	mustSaveCiphertext(t, []byte("original"))
+	originalSync := syncLiveVaultDir
+	syncErr := errors.New("fixture directory sync failure")
+	syncLiveVaultDir = func(string) error { return syncErr }
+	defer func() { syncLiveVaultDir = originalSync }()
+
+	result, err := SaveCiphertext([]byte("updated"), CiphertextRevision([]byte("original")))
+	if err != nil || !errors.Is(result.Warning, syncErr) || !strings.Contains(result.Warning.Error(), "durability is uncertain") {
+		t.Fatalf("SaveCiphertext() error = %v, warning = %v", err, result.Warning)
+	}
+	if got, err := LoadCiphertext(); err != nil || string(got) != "updated" {
+		t.Fatalf("LoadCiphertext() = %q, %v, want updated ciphertext", got, err)
+	}
+}
+
+func mustSaveCiphertext(t *testing.T, ciphertext []byte) {
+	t.Helper()
+	revision, err := ObserveRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := SaveCiphertext(ciphertext, revision); err != nil || result.Warning != nil {
+		t.Fatalf("SaveCiphertext() error = %v, warning = %v", err, result.Warning)
 	}
 }
 
