@@ -12,7 +12,7 @@ func runPassphrase(args []string) int {
 		return 2
 	}
 
-	v, _, err := loadUnlockedVault()
+	v, _, revision, err := loadUnlockedVault()
 	if err != nil {
 		printCommandError(err)
 		return 1
@@ -24,8 +24,7 @@ func runPassphrase(args []string) int {
 		return 1
 	}
 
-	if err := saveVault(v, newPassphrase); err != nil {
-		printCommandError(err)
+	if !reportVaultCommit(saveVault(v, newPassphrase, revision)) {
 		return 1
 	}
 

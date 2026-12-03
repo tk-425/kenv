@@ -16,7 +16,7 @@ func runList(args []string) int {
 		return 2
 	}
 
-	v, _, err := loadUnlockedVault()
+	v, _, _, err := loadUnlockedVault()
 	if err != nil {
 		printCommandError(err)
 		return 1

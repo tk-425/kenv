@@ -1,12 +1,14 @@
 package vault
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -30,9 +32,28 @@ var (
 	ErrUnexpectedType      = errors.New("unexpected file type")
 	ErrVaultMissing        = errors.New("vault does not exist")
 	ErrBackupMissing       = errors.New("backup does not exist")
+	ErrVaultChanged        = errors.New("vault changed while this command was running; nothing was saved; retry the command")
 )
 
-var backupNow = time.Now
+var (
+	backupNow        = time.Now
+	syncLiveVaultDir = syncDirectory
+)
+
+// Revision identifies the ciphertext a writer observed. The zero value means the vault was absent.
+type Revision struct {
+	digest  [sha256.Size]byte
+	present bool
+}
+
+func CiphertextRevision(ciphertext []byte) Revision {
+	return Revision{digest: sha256.Sum256(ciphertext), present: true}
+}
+
+// CommitResult is returned on successful replacement, even if subsequent maintenance failed.
+type CommitResult struct {
+	Warning error
+}
 
 type PathState int
 
@@ -150,6 +171,10 @@ func LoadCiphertext() ([]byte, error) {
 		return nil, err
 	}
 
+	return readCiphertext(path)
+}
+
+func readCiphertext(path string) ([]byte, error) {
 	state, err := validateVaultFile(path)
 	if err != nil {
 		return nil, err
@@ -166,60 +191,104 @@ func LoadCiphertext() ([]byte, error) {
 	return data, nil
 }
 
-func SaveCiphertext(ciphertext []byte) error {
+// ObserveRevision captures the state of the live vault without unlocking it.
+func ObserveRevision() (Revision, error) {
+	ciphertext, err := LoadCiphertext()
+	return observedRevision(ciphertext, err)
+}
+
+func observedRevision(ciphertext []byte, err error) (Revision, error) {
+	if errors.Is(err, ErrVaultMissing) {
+		return Revision{}, nil
+	}
+	if err != nil {
+		return Revision{}, err
+	}
+	return CiphertextRevision(ciphertext), nil
+}
+
+func SaveCiphertext(ciphertext []byte, expected Revision) (CommitResult, error) {
+	return commitCiphertext(ciphertext, expected, true)
+}
+
+func commitCiphertext(ciphertext []byte, expected Revision, recordPostBackup bool) (CommitResult, error) {
 	dir, err := VaultDirPath()
 	if err != nil {
-		return err
+		return CommitResult{}, err
+	}
+	if err := ensureVaultDir(dir); err != nil {
+		return CommitResult{}, err
 	}
 
-	if err := ensureVaultDir(dir); err != nil {
-		return err
-	}
-	backupDir, err := BackupDirPath()
+	// Lock the stable directory inode, not the vault inode that rename replaces.
+	lock, err := os.Open(dir)
 	if err != nil {
-		return err
+		return CommitResult{}, fmt.Errorf("open vault directory for locking: %w", err)
 	}
-	if err := ensureBackupDir(backupDir); err != nil {
-		return err
+	defer lock.Close()
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		return CommitResult{}, fmt.Errorf("lock vault directory: %w", err)
 	}
 
 	path := filepath.Join(dir, vaultFileName)
-	state, err := validateVaultFile(path)
+	currentCiphertext, readErr := readCiphertext(path)
+	current, err := observedRevision(currentCiphertext, readErr)
 	if err != nil {
-		return err
+		return CommitResult{}, err
 	}
-	if state == PathUnsafe {
-		return fmt.Errorf("%w: %s", ErrUnsafePath, path)
+	if current != expected {
+		return CommitResult{}, ErrVaultChanged
 	}
-	if state == PathValid {
-		existingCiphertext, err := os.ReadFile(path)
-		if err != nil {
-			return fmt.Errorf("read current vault ciphertext: %w", err)
+
+	backupDir := filepath.Join(dir, backupDirName)
+	if err := ensureBackupDir(backupDir); err != nil {
+		return CommitResult{}, err
+	}
+	if current.present {
+		if _, err := writeBackupSnapshot(backupDir, backupSnapshotKindPre, currentCiphertext); err != nil {
+			return CommitResult{}, err
 		}
-		if _, err := writeBackupSnapshot(backupDir, backupSnapshotKindPre, existingCiphertext); err != nil {
+	}
+	var postSnapshot BackupSnapshot
+	if recordPostBackup {
+		postSnapshot, err = writePendingBackupSnapshot(backupDir, backupSnapshotKindPost, ciphertext)
+		if err != nil {
+			return CommitResult{}, err
+		}
+	}
+
+	if err := replaceVaultFile(dir, path, ciphertext); err != nil {
+		return CommitResult{}, err
+	}
+	// Rename is the commit point. Nothing below should tell a caller to retry the write.
+	if err := syncLiveVaultDir(dir); err != nil {
+		return CommitResult{Warning: fmt.Errorf("vault replaced, but durability is uncertain and backup maintenance did not finish: %w", err)}, nil
+	}
+	if recordPostBackup || current.present {
+		if err := maintainBackups(backupDir, postSnapshot); err != nil {
+			return CommitResult{Warning: fmt.Errorf("vault saved, but backup maintenance failed: %w", err)}, nil
+		}
+	}
+	return CommitResult{}, nil
+}
+
+func maintainBackups(dir string, pending BackupSnapshot) error {
+	if pending.Name != "" {
+		snapshot, err := finalizePendingBackupSnapshot(pending)
+		if err != nil {
+			return err
+		}
+		if err := updateLatestBackupMarker(dir, snapshot.Name); err != nil {
 			return err
 		}
 	}
-	postSnapshot, err := writePendingBackupSnapshot(backupDir, backupSnapshotKindPost, ciphertext)
-	if err != nil {
-		return err
-	}
-
-	if err := writeVaultFileAtomically(dir, path, ciphertext); err != nil {
-		return err
-	}
-	postSnapshot, err = finalizePendingBackupSnapshot(postSnapshot)
-	if err != nil {
-		return err
-	}
-	if err := updateLatestBackupMarker(backupDir, postSnapshot.Name); err != nil {
-		return err
-	}
-	if err := pruneBackupSnapshots(backupDir, maxBackupSnapshots); err != nil {
-		return err
-	}
-
-	return nil
+	return pruneBackupSnapshots(dir, maxBackupSnapshots)
 }
 
 func ensureVaultDir(path string) error {
@@ -234,7 +303,7 @@ func ensureVaultDir(path string) error {
 		return fmt.Errorf("%w: %s", ErrUnsafePath, path)
 	}
 
-	if err := os.Mkdir(path, 0o700); err != nil {
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("create vault directory: %w", err)
 	}
 
@@ -276,7 +345,7 @@ func ensureBackupDir(path string) error {
 	return nil
 }
 
-func writeVaultFileAtomically(dir, path string, ciphertext []byte) error {
+func replaceVaultFile(dir, path string, ciphertext []byte) error {
 	tempFile, err := os.CreateTemp(dir, vaultFileName+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create temp vault file: %w", err)
@@ -310,11 +379,6 @@ func writeVaultFileAtomically(dir, path string, ciphertext []byte) error {
 	}
 
 	cleanup = false
-
-	if err := syncDirectory(dir); err != nil {
-		return err
-	}
-
 	return nil
 }
 
@@ -474,51 +538,16 @@ func ListBackupSnapshots() ([]BackupSnapshot, error) {
 	return snapshots, nil
 }
 
-func RestoreBackupSnapshot(snapshot BackupSnapshot, passphrase string) error {
+func RestoreBackupSnapshot(snapshot BackupSnapshot, passphrase string, expected Revision) (CommitResult, error) {
 	ciphertext, err := os.ReadFile(snapshot.Path)
 	if err != nil {
-		return fmt.Errorf("read backup snapshot: %w", err)
+		return CommitResult{}, fmt.Errorf("read backup snapshot: %w", err)
 	}
 	if _, err := DecryptVault(ciphertext, passphrase); err != nil {
-		return err
+		return CommitResult{}, err
 	}
 
-	dir, err := VaultDirPath()
-	if err != nil {
-		return err
-	}
-	if err := ensureVaultDir(dir); err != nil {
-		return err
-	}
-	backupDir, err := BackupDirPath()
-	if err != nil {
-		return err
-	}
-	if err := ensureBackupDir(backupDir); err != nil {
-		return err
-	}
-	livePath := filepath.Join(dir, vaultFileName)
-	state, err := validateVaultFile(livePath)
-	if err != nil {
-		return err
-	}
-	if state == PathValid {
-		liveCiphertext, err := os.ReadFile(livePath)
-		if err != nil {
-			return fmt.Errorf("read current vault ciphertext: %w", err)
-		}
-		if _, err := writeBackupSnapshot(backupDir, backupSnapshotKindPre, liveCiphertext); err != nil {
-			return err
-		}
-		if err := pruneBackupSnapshots(backupDir, maxBackupSnapshots); err != nil {
-			return err
-		}
-	}
-	if err := writeVaultFileAtomically(dir, livePath, ciphertext); err != nil {
-		return err
-	}
-
-	return nil
+	return commitCiphertext(ciphertext, expected, false)
 }
 
 func readLatestBackupMarker(dir string) (string, error) {

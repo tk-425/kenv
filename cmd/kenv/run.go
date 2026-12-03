@@ -38,7 +38,7 @@ func runCmd(args []string) int {
 
 	resolved := map[string]string{}
 	if len(parsed.PlaceholderCandidates) > 0 {
-		unlocked, _, err := loadUnlockedVault()
+		unlocked, _, _, err := loadUnlockedVault()
 		if err != nil {
 			printCommandError(err)
 			return 1
