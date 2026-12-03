@@ -46,6 +46,29 @@ func TestAddScopedCredentialRejectsDuplicateScopedEnvKey(t *testing.T) {
 	}
 }
 
+func TestLegacyEnvKey(t *testing.T) {
+	v := testVault()
+	legacy := v.Credentials[0]
+	legacy.EnvKey = "LEGACY-KEY"
+	v.Credentials[0] = legacy
+
+	ciphertext, err := EncryptVault(v, "fixture-passphrase")
+	if err != nil {
+		t.Fatalf("EncryptVault() rejected legacy key: %v", err)
+	}
+	unlocked, err := DecryptVault(ciphertext, "fixture-passphrase")
+	if err != nil {
+		t.Fatalf("DecryptVault() rejected legacy key: %v", err)
+	}
+	got, err := GetCredentialByScopeAndEnvKey(unlocked, legacy.ScopeID, legacy.EnvKey)
+	if err != nil || got.EnvKey != legacy.EnvKey {
+		t.Fatalf("legacy lookup: key=%q err=%v, want %q", got.EnvKey, err, legacy.EnvKey)
+	}
+	if err := RemoveCredentialByScopeAndEnvKey(&unlocked, legacy.ScopeID, legacy.EnvKey); err != nil {
+		t.Fatalf("legacy removal: %v", err)
+	}
+}
+
 func TestListCredentialsInScopeReturnsCopy(t *testing.T) {
 	credentials, err := ListCredentialsInScope(testVault(), "github.com/tk-425/kenv")
 	if err != nil {

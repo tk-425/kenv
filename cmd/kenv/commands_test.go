@@ -110,6 +110,39 @@ func TestRunAddPrintsNormalizedEnvAssignment(t *testing.T) {
 	}
 }
 
+func TestRunAddRejectsInvalidEnvKey(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	createTestVault(t, "vault-passphrase", nil)
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	defer stubCLIEnv(t, cliStubOptions{
+		stdout:           &stdoutBuf,
+		stderr:           &stderrBuf,
+		promptPassphrase: func(string) (string, error) { return "vault-passphrase", nil },
+		promptSecret:     func(string) (string, error) { return "fixture-value", nil },
+		confirmScope:     func(vault.Scope) (bool, error) { return true, nil },
+		detectScope: func(string) (vault.Scope, error) {
+			return vault.Scope{ID: "local:fixture", Label: "fixture", Path: "/tmp/fixture"}, nil
+		},
+	})()
+
+	for _, key := range []string{"BAD-KEY", "1KEY", "KEY SPACE", "ÉKEY", "KEY=VALUE"} {
+		t.Run(key, func(t *testing.T) {
+			stdoutBuf.Reset()
+			stderrBuf.Reset()
+			if got := runAdd([]string{key}); got != 1 {
+				t.Fatalf("runAdd() = %d, want 1", got)
+			}
+			if stdoutBuf.Len() != 0 || stderrBuf.String() != vault.ErrInvalidCredentialName.Error()+"\n" {
+				t.Fatalf("stdout=%q stderr=%q, want only invalid credential name on stderr", stdoutBuf.String(), stderrBuf.String())
+			}
+		})
+	}
+	if got := len(decryptTestVault(t, "vault-passphrase").Credentials); got != 0 {
+		t.Fatalf("vault has %d credentials, want none", got)
+	}
+}
+
 func TestRunAddFailsWhenMigrationIsPending(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	createTestVault(t, "vault-passphrase", []vault.Credential{

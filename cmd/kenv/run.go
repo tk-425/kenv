@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/tk-425/kenv/internal/envfile"
@@ -10,7 +11,11 @@ import (
 )
 
 func runCmd(args []string) int {
-	if wantsHelp(args) {
+	launcherArgs := args
+	if separator := slices.Index(args, "--"); separator >= 0 {
+		launcherArgs = args[:separator]
+	}
+	if wantsHelp(launcherArgs) {
 		printRunUsage()
 		return 0
 	}
@@ -80,7 +85,7 @@ func hasRunShape(args []string) bool {
 		if index+3 > len(args) {
 			return false
 		}
-		if args[index+1] == "" {
+		if args[index+1] == "" || args[index+1] == "--" {
 			return false
 		}
 		if args[index+2] != "--" {
