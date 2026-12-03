@@ -1,18 +1,33 @@
+# Agent config
+.agents/
+.claude/
+.codex/
+.opencode/
+.pi/
+AGENTS.md
+CLAUDE.md
+
+# Docs
+.docs/
+
+# Tool output
+graphify-out/
+.code-review-graph/
+.codegraph/
+.trail/
+
+# Tool config
+.mcp.json
+opencode.json
+.graphifyignore
+
 # vscode
 .vscode/
 
 # AI Agents
-.claude/
 .pipeline/
 .pipeline-archive/
 .vmem/
-.agents/
-.codex/
-.opencode/
-.mcp.json
-opencode.json
-CLAUDE.md
-AGENTS.md
 CONTEXT.md
 
 # docs
