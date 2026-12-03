@@ -7,6 +7,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"github.com/tk-425/kenv/internal/envkey"
 )
 
 const (
@@ -34,9 +36,9 @@ func AddScopedCredential(v *Vault, scope Scope, envKey, secret string, now time.
 		return Credential{}, err
 	}
 
-	normalizedKey, err := normalizeCredentialName(envKey)
-	if err != nil {
-		return Credential{}, err
+	normalizedKey := strings.TrimSpace(envKey)
+	if !envkey.Valid(normalizedKey) {
+		return Credential{}, ErrInvalidCredentialName
 	}
 
 	if _, err := GetCredentialByScopeAndEnvKey(*v, normalizedScope.ID, normalizedKey); err == nil {
