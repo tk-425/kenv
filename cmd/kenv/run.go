@@ -36,7 +36,7 @@ func runCmd(args []string) int {
 		fmt.Fprintln(stderr, warning.Message)
 	}
 
-	resolved := map[string]string{}
+	var values map[string]string
 	if len(parsed.PlaceholderCandidates) > 0 {
 		unlocked, _, _, err := loadUnlockedVault()
 		if err != nil {
@@ -44,14 +44,22 @@ func runCmd(args []string) int {
 			return 1
 		}
 
-		resolved, err = vault.ResolvePlaceholders(unlocked, collectPlaceholderTokens(parsed.PlaceholderCandidates))
+		var scopeID string
+		if scope, err := detectCurrentScope(); err == nil {
+			scopeID = scope.ID
+		}
+		resolved, err := vault.ResolvePlaceholders(unlocked, collectPlaceholderTokens(parsed.PlaceholderCandidates), scopeID)
 		if err != nil {
 			printCommandError(err)
 			return 1
 		}
+		if resolved.CrossScope {
+			fmt.Fprintln(stderr, "warning: using credentials from another project scope")
+		}
+		values = resolved.Values
 	}
 
-	env := buildChildEnv(options.inheritEnv, parsed, resolved)
+	env := buildChildEnv(options.inheritEnv, parsed, values)
 	code, err := runChildProcess(options.command, env)
 	if err != nil {
 		printCommandError(err)
