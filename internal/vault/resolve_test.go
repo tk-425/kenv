@@ -20,7 +20,7 @@ func TestResolvePlaceholdersReturnsResolvedMapping(t *testing.T) {
 		"kvn_aaaaaaaaaaaaaaaaaaaa",
 		"kvn_bbbbbbbbbbbbbbbbbbbb",
 		"kvn_aaaaaaaaaaaaaaaaaaaa",
-	})
+	}, "github.com/tk-425/kenv")
 	if err != nil {
 		t.Fatalf("ResolvePlaceholders() error = %v", err)
 	}
@@ -29,18 +29,18 @@ func TestResolvePlaceholdersReturnsResolvedMapping(t *testing.T) {
 		"kvn_aaaaaaaaaaaaaaaaaaaa": "sk-openai",
 		"kvn_bbbbbbbbbbbbbbbbbbbb": "sk-anthropic",
 	}
-	if !reflect.DeepEqual(resolved, want) {
-		t.Fatalf("ResolvePlaceholders() = %#v, want %#v", resolved, want)
+	if !reflect.DeepEqual(resolved.Values, want) || resolved.CrossScope {
+		t.Fatalf("ResolvePlaceholders() = %#v, want %#v and no cross-scope match", resolved, want)
 	}
 }
 
 func TestResolvePlaceholdersReturnsEmptyMappingForEmptyInput(t *testing.T) {
-	resolved, err := ResolvePlaceholders(Vault{Version: CurrentVersion}, nil)
+	resolved, err := ResolvePlaceholders(Vault{Version: CurrentVersion}, nil, "")
 	if err != nil {
 		t.Fatalf("ResolvePlaceholders() error = %v, want nil", err)
 	}
-	if len(resolved) != 0 {
-		t.Fatalf("len(ResolvePlaceholders()) = %d, want 0", len(resolved))
+	if len(resolved.Values) != 0 {
+		t.Fatalf("len(ResolvePlaceholders().Values) = %d, want 0", len(resolved.Values))
 	}
 }
 
@@ -57,7 +57,7 @@ func TestResolvePlaceholdersReturnsOrderedDeduplicatedUnknowns(t *testing.T) {
 		"kvn_aaaaaaaaaaaaaaaaaaaa",
 		"kvn_othermissingbbbbbb",
 		"kvn_missingmissingaaaa",
-	})
+	}, "")
 	if err == nil {
 		t.Fatal("ResolvePlaceholders() error = nil, want unknown placeholders error")
 	}
@@ -82,7 +82,7 @@ func TestResolvePlaceholdersReturnsOrderedDeduplicatedUnknowns(t *testing.T) {
 	}
 }
 
-func TestResolvePlaceholdersReturnsNilMapOnUnknowns(t *testing.T) {
+func TestResolvePlaceholdersReturnsZeroResultOnUnknowns(t *testing.T) {
 	v := Vault{
 		Version: CurrentVersion,
 		Credentials: []Credential{
@@ -93,11 +93,11 @@ func TestResolvePlaceholdersReturnsNilMapOnUnknowns(t *testing.T) {
 	resolved, err := ResolvePlaceholders(v, []string{
 		"kvn_aaaaaaaaaaaaaaaaaaaa",
 		"kvn_missingmissingaaaa",
-	})
+	}, "local:other")
 	if err == nil {
 		t.Fatal("ResolvePlaceholders() error = nil, want error")
 	}
-	if resolved != nil {
-		t.Fatalf("ResolvePlaceholders() map = %#v, want nil on unknown placeholders", resolved)
+	if resolved.Values != nil || resolved.CrossScope {
+		t.Fatalf("ResolvePlaceholders() = %#v, want zero result on unknown placeholders", resolved)
 	}
 }
