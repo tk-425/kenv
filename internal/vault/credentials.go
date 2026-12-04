@@ -92,46 +92,49 @@ func ListCredentialsInScope(v Vault, scopeID string) ([]CredentialMetadata, erro
 }
 
 func GetCredentialByScopeAndEnvKey(v Vault, scopeID, envKey string) (Credential, error) {
-	normalizedScopeID, err := normalizeCredentialName(scopeID)
+	i, err := scopedCredentialIndex(v, scopeID, envKey)
 	if err != nil {
 		return Credential{}, err
 	}
+	return v.Credentials[i], nil
+}
 
-	normalizedKey, err := normalizeCredentialName(envKey)
+func SetCredentialSecret(v *Vault, scopeID, envKey, secret string) error {
+	i, err := scopedCredentialIndex(*v, scopeID, envKey)
 	if err != nil {
-		return Credential{}, err
+		return err
 	}
-
-	for _, credential := range v.Credentials {
-		if credential.ScopeID == normalizedScopeID && credential.EnvKey == normalizedKey {
-			return credential, nil
-		}
-	}
-
-	return Credential{}, ErrCredentialNotFound
+	v.Credentials[i].Secret = secret
+	return nil
 }
 
 func RemoveCredentialByScopeAndEnvKey(v *Vault, scopeID, envKey string) error {
-	normalizedScopeID, err := normalizeCredentialName(scopeID)
+	i, err := scopedCredentialIndex(*v, scopeID, envKey)
 	if err != nil {
 		return err
+	}
+	v.Credentials = append(v.Credentials[:i], v.Credentials[i+1:]...)
+	return nil
+}
+
+func scopedCredentialIndex(v Vault, scopeID, envKey string) (int, error) {
+	normalizedScopeID, err := normalizeCredentialName(scopeID)
+	if err != nil {
+		return 0, err
 	}
 
 	normalizedKey, err := normalizeCredentialName(envKey)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	for i, credential := range v.Credentials {
-		if credential.ScopeID != normalizedScopeID || credential.EnvKey != normalizedKey {
-			continue
+		if credential.ScopeID == normalizedScopeID && credential.EnvKey == normalizedKey {
+			return i, nil
 		}
-
-		v.Credentials = append(v.Credentials[:i], v.Credentials[i+1:]...)
-		return nil
 	}
 
-	return ErrCredentialNotFound
+	return 0, ErrCredentialNotFound
 }
 
 func FindLocalScopeCredentialsByPath(v Vault, scopePath string) ([]Credential, error) {
