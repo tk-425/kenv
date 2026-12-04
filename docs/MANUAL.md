@@ -372,9 +372,9 @@ Use `--inherit-env` only when the child command actually needs values from the c
 
 Important:
 
-- `kenv run` does not resolve by env key or by project scope
-- it resolves only by placeholder token
-- unknown placeholders fail closed before the child process is started
+- `kenv run` resolves by placeholder token, not by env key or project scope. Unknown placeholders stop the launch.
+- If any resolved credential belongs to a different project scope, `kenv run` prints one warning to stderr and launches normally. The warning contains no credential details and is not an access-control check. Credential management commands remain scoped.
+- The warning compares against the scope of the directory you launch from. `--env` selects the env file but does not change that scope. If the launch scope cannot be determined, `kenv run` skips the scope warning.
 
 ### `kenv scope migrate`
 

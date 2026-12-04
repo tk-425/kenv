@@ -26,11 +26,24 @@ func TestRunSubprocess(t *testing.T) {
 	home := t.TempDir()
 	project := t.TempDir()
 	t.Setenv("HOME", home)
+	otherProject := t.TempDir()
+	scope, err := vault.DetectScope(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherScope, err := vault.DetectScope(otherProject)
+	if err != nil {
+		t.Fatal(err)
+	}
 	const placeholder = "kvn_aaaaaaaaaaaaaaaaaaaa"
-	createTestVault(t, "fixture-passphrase", []vault.Credential{{
-		ScopeID: "local:fixture", ScopeLabel: "fixture", ScopePath: project,
-		EnvKey: "RESOLVED", Placeholder: placeholder, Secret: "from-vault",
-	}})
+	const foreignOne = "kvn_bbbbbbbbbbbbbbbbbbbb"
+	const foreignTwo = "kvn_cccccccccccccccccccc"
+	const missing = "kvn_dddddddddddddddddddd"
+	createTestVault(t, "fixture-passphrase", []vault.Credential{
+		testCredential(scope.ID, scope.Label, scope.Path, "RESOLVED", placeholder, "from-vault"),
+		testCredential(otherScope.ID, otherScope.Label, otherScope.Path, "OVERLAY", foreignOne, "foreign-overlay"),
+		testCredential(otherScope.ID, otherScope.Label, otherScope.Path, "RESOLVED", foreignTwo, "foreign-resolved"),
+	})
 	if err := os.WriteFile(filepath.Join(project, ".env"), []byte("OVERLAY=from-file\nRESOLVED="+placeholder+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -38,10 +51,29 @@ func TestRunSubprocess(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	foreignEnv := filepath.Join(otherProject, ".env")
+	if err := os.WriteFile(foreignEnv, []byte("OVERLAY="+foreignOne+"\nRESOLVED="+foreignTwo+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missingEnv := filepath.Join(project, "missing.env")
+	if err := os.WriteFile(missingEnv, []byte("OVERLAY="+foreignOne+"\nRESOLVED="+missing+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	unknownScopeDir := t.TempDir()
+	// A symlink loop makes .git stat fail rather than fall back to a local scope.
+	if err := os.Symlink(".git", filepath.Join(unknownScopeDir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vault.DetectScope(unknownScopeDir); !errors.Is(err, vault.ErrScopeDetectionFailed) {
+		t.Fatalf("scope detection error = %v, want ErrScopeDetectionFailed", err)
+	}
+
 	child := []string{executable, "-test.run=^TestRunSubprocessHelper$", "--", "child"}
+	const foreignOutput = "PARENT_ONLY=\"\" (false)\nOVERLAY=\"foreign-overlay\" (true)\nRESOLVED=\"foreign-resolved\" (true)\n"
 	childArgs := []string{"--help", "-h", "--env", "two words", "", "--"}
 	cases := []struct {
 		name       string
+		dir        string
 		launcher   []string
 		childArgs  []string
 		wantStdout string
@@ -65,6 +97,22 @@ func TestRunSubprocess(t *testing.T) {
 			wantStdout: "PARENT_ONLY=\"from-parent\" (true)\nOVERLAY=\"from-file\" (true)\nRESOLVED=\"from-vault\" (true)\n",
 		},
 		{
+			name: "foreign env file warns once and launches", launcher: []string{"--env", foreignEnv, "--"}, childArgs: []string{"env"},
+			wantStdout: foreignOutput, wantStderr: "warning: using credentials from another project scope\n",
+		},
+		{
+			name: "same env file is silent in its own scope", dir: otherProject, launcher: []string{"--env", foreignEnv, "--"}, childArgs: []string{"env"},
+			wantStdout: foreignOutput,
+		},
+		{
+			name: "scope detection failure still launches", dir: unknownScopeDir, launcher: []string{"--env", foreignEnv, "--"}, childArgs: []string{"env"},
+			wantStdout: foreignOutput,
+		},
+		{
+			name: "unknown placeholder prevents launch", launcher: []string{"--env", missingEnv, "--"}, childArgs: []string{"env"},
+			wantStderr: "unknown placeholder(s): " + missing + "\n", wantExit: 1,
+		},
+		{
 			name: "exit status", launcher: []string{"--env", "empty.env", "--"}, childArgs: []string{"exit"},
 			wantStderr: "child stderr\n", wantExit: 23,
 		},
@@ -78,7 +126,10 @@ func TestRunSubprocess(t *testing.T) {
 			args = append(args, child...)
 			args = append(args, tc.childArgs...)
 			cmd := exec.CommandContext(ctx, executable, args...)
-			cmd.Dir = project
+			cmd.Dir = tc.dir
+			if cmd.Dir == "" {
+				cmd.Dir = project
+			}
 			cmd.Env = append(os.Environ(), "PARENT_ONLY=from-parent", "OVERLAY=from-parent", "RESOLVED=from-parent")
 			var gotStdout, gotStderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &gotStdout, &gotStderr
