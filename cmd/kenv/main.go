@@ -20,6 +20,8 @@ func run(args []string) int {
 		return runInit(args[1:])
 	case "add":
 		return runAdd(args[1:])
+	case "set":
+		return runSet(args[1:])
 	case "list":
 		return runList(args[1:])
 	case "show":
@@ -55,6 +57,7 @@ Usage:
 	Commands:
 	  init          Initialize the local vault
 	  add           Add a secret and return its placeholder
+	  set           Replace a scoped secret without changing its placeholder
 	  list          List scoped secret placeholders
 	  show          Show the placeholder for a scoped secret
 	  rm            Remove a scoped secret from the vault
