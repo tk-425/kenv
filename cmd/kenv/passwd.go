@@ -34,5 +34,8 @@ func runPassphrase(args []string) int {
 
 func printPassphraseUsage() {
 	fmt.Fprintln(stderr, `Usage:
-  kenv passwd`)
+  kenv passwd
+
+Older snapshots may still require the old passphrase. Changing the vault
+passphrase does not revoke existing snapshots or rotate API keys.`)
 }

@@ -36,7 +36,7 @@ When no usable Git identity exists, `kenv` falls back to a deterministic local s
 This means:
 
 - `OPENAI_API_KEY` in project A can differ from `OPENAI_API_KEY` in project B
-- `kenv show` and `kenv rm` stay inside the current project scope
+- `kenv set`, `kenv show`, and `kenv rm` stay inside the current project scope
 - `kenv run` still resolves by placeholder token, not by `scope_id` plus `env_key`
 
 ### Placeholders, not raw secrets
@@ -219,6 +219,18 @@ Common errors:
 - `credential already exists`
 - `this project has pending local-to-git scope migration; run \`kenv scope migrate\` first`
 - scope detection errors
+
+### `kenv set`
+
+Replace the value of an existing secret in the current project scope:
+
+```bash
+kenv set OPENAI_API_KEY
+```
+
+Unlock the vault, confirm the detected scope, and enter the replacement value at the hidden prompt. On success, `kenv` prints `updated OPENAI_API_KEY`. The placeholder stays the same, so existing `.env` files need no edits. The new value is available on the next `kenv run`.
+
+If the key is missing from the current scope, `set` fails without creating it. Use `kenv add` to create a new credential. If scope migration is pending, run `kenv scope migrate` first.
 
 ### `kenv list`
 
@@ -420,16 +432,18 @@ Behavior:
 - shows available snapshots in reverse chronological order
 - marks the latest complete post-save snapshot as recommended
 - still allows selecting older pre-save snapshots for rollback
-- prompts for the vault passphrase before restoring
-- validates the selected snapshot before replacing the live vault
+- prompts for the passphrase used to encrypt the snapshot you plan to restore
+- validates the selected snapshot before replacing the live vault with that snapshot
 - works even if `~/.kenv/vault.age` is missing
 - snapshots the current live vault before restore when one exists
+
+Snapshots encrypted before `kenv passwd` may still require the old passphrase. After restoring one, unlock the live vault with the snapshot's passphrase. Restoring an older snapshot can also bring back older secret values; it cannot reactivate a key revoked at its provider.
 
 Notes:
 
 - backups are created automatically around mutating vault writes
 - retention is fixed at 10 snapshots in the current version
-- backup failures are treated as save failures so recoverability is not silently weakened
+- failures before replacement leave the live vault unchanged; backup maintenance failures after replacement are reported as warnings
 
 ### `kenv version`
 
@@ -466,6 +480,8 @@ Behavior:
 - re-encrypts the vault with the new passphrase
 - preserves all existing credentials
 - creates automatic backup snapshots before and after the change
+
+Changing the vault passphrase does not re-encrypt or revoke existing snapshots, and does not rotate or revoke the underlying API keys. See [`kenv backup restore`](#kenv-backup-restore) for which passphrase to use when restoring an older snapshot.
 
 Success output:
 
@@ -546,24 +562,15 @@ After Git initialization and remote setup:
 kenv scope migrate
 ```
 
-### Rotating a secret
+### Rotating an API key
 
-To change the vault passphrase:
-
-```bash
-kenv passwd
-```
-
-This re-encrypts the vault with a new passphrase while preserving all credentials. A backup snapshot is created automatically.
-
-To rotate an individual secret, use:
+Create a replacement key with your provider, then update the saved value from your project:
 
 ```bash
-kenv rm OPENAI_API_KEY
-kenv add OPENAI_API_KEY
+kenv set OPENAI_API_KEY
 ```
 
-Remember to update any placeholder still present in your `.env` files.
+Restart any apps that need the new value through `kenv run` and verify they work. Revoke the old key with the provider when it is safe to do so. You do not need to edit `.env`: the placeholder has not changed. If the old key may be exposed, follow your provider's incident guidance for revoking it promptly.
 
 ### Removing a secret
 
@@ -773,7 +780,7 @@ Migration rules:
 
 ### What migration-required errors mean
 
-If `kenv add`, `kenv list`, `kenv show`, or `kenv rm` tells you to run `kenv scope migrate`, it means:
+If `kenv add`, `kenv set`, `kenv list`, `kenv show`, or `kenv rm` tells you to run `kenv scope migrate`, it means:
 
 - the current project is now Git-backed
 - matching local-scope credentials still exist for this exact project path
@@ -795,7 +802,7 @@ The passphrase was incorrect, or the vault could not be unlocked with the provid
 
 ### `credential already exists`
 
-That env key already exists in the current scope. Use a different env key, remove the old one, or inspect it with:
+That env key already exists in the current scope. Use `kenv set <env-key>` to replace its value without changing its placeholder, or inspect it with:
 
 ```bash
 kenv list
@@ -831,7 +838,7 @@ Check that you are running inside the intended project root or nested directory.
 - `kenv` is a local CLI, not a cloud secret manager
 - it helps keep raw secrets out of `.env` files and day-to-day command lines
 - the encrypted vault is local to the user environment
-- wrong-scope behavior in `show` and `rm` is treated as an important boundary
+- `set`, `show`, and `rm` only act on keys in the current project scope
 - placeholders remain globally unique to avoid ambiguous runtime resolution
 - placeholder validation is intentionally strict; padded placeholder strings are rejected rather than silently trimmed into validity
 
@@ -888,6 +895,12 @@ Add a secret:
 
 ```bash
 kenv add OPENAI_API_KEY >> .env
+```
+
+Replace the value without changing its placeholder:
+
+```bash
+kenv set OPENAI_API_KEY
 ```
 
 List current project secrets:

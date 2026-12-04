@@ -78,5 +78,8 @@ Subcommands:
 
 func printBackupRestoreUsage() {
 	fmt.Fprintln(stderr, `Usage:
-  kenv backup restore`)
+  kenv backup restore
+
+Enter the passphrase used to encrypt the snapshot you plan to restore.
+Snapshots created before kenv passwd may require the old passphrase.`)
 }

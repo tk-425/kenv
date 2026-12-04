@@ -97,6 +97,57 @@ func TestRunSubprocess(t *testing.T) {
 	}
 }
 
+func TestSetPreservesPlaceholderForNextLaunch(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	project := t.TempDir()
+	scope, err := vault.DetectScope(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := testCredential(scope.ID, scope.Label, scope.Path, "RESOLVED", "kvn_aaaaaaaaaaaaaaaaaaaa", "fixture-original")
+	other := testCredential("local:other", "other", "/other", original.EnvKey, "kvn_bbbbbbbbbbbbbbbbbbbb", "fixture-other")
+	createTestVault(t, "fixture-passphrase", []vault.Credential{other, original})
+	envPath := filepath.Join(project, ".env")
+	assignment := original.EnvKey + "=" + original.Placeholder + "\n"
+	if err := os.WriteFile(envPath, []byte(assignment), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	invoke := func(args []string, wantStdout string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, executable, append([]string{"-test.run=^TestRunSubprocessHelper$", "--"}, args...)...)
+		cmd.Dir = project
+		var out, diagnostic bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &diagnostic
+		if err := cmd.Run(); err != nil || out.String() != wantStdout || diagnostic.Len() != 0 {
+			t.Fatalf("CLI: %v, stdout=%q, stderr=%q; want stdout=%q and no diagnostic", err, &out, &diagnostic, wantStdout)
+		}
+	}
+
+	invoke([]string{"set", " RESOLVED "}, "updated RESOLVED\n")
+	invoke([]string{"launcher", "show", "RESOLVED"}, original.Placeholder+"\n")
+	invoke([]string{"launcher", "run", "--", executable, "-test.run=^TestRunSubprocessHelper$", "--", "child", "env"},
+		"PARENT_ONLY=\"\" (false)\nOVERLAY=\"\" (false)\nRESOLVED=\"fixture-replacement\" (true)\n")
+
+	live := decryptTestVault(t, "fixture-passphrase")
+	if len(live.Credentials) != 2 {
+		t.Fatal("set changed the number of credentials")
+	}
+	original.Secret = "fixture-replacement"
+	if live.Credentials[0] != other || live.Credentials[1] != original {
+		t.Fatal("set changed something other than the targeted secret")
+	}
+	if data, err := os.ReadFile(envPath); err != nil || string(data) != assignment {
+		t.Fatalf(".env was not preserved: %v", err)
+	}
+}
+
 func TestOverlappingVaultWriters(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {
@@ -183,6 +234,12 @@ func TestRunSubprocessHelper(t *testing.T) {
 		// Stub only the terminal prompt; exercise real vault reads and decryption.
 		promptPassphrase = func(string) (string, error) { return "fixture-passphrase", nil }
 		os.Args = append(os.Args[:1], args[1:]...)
+		main()
+	case len(args) == 2 && args[0] == "set":
+		promptPassphrase = func(string) (string, error) { return "fixture-passphrase", nil }
+		confirmScopeFunc = func(vault.Scope) (bool, error) { return true, nil }
+		promptSecretValue = func(string) (string, error) { return "fixture-replacement", nil }
+		os.Args = append(os.Args[:1], args...)
 		main()
 	case len(args) == 2 && args[0] == "add-writer":
 		promptPassphrase = func(string) (string, error) { return "fixture-passphrase", nil }

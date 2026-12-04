@@ -173,6 +173,51 @@ func TestRunAddFailsWhenMigrationIsPending(t *testing.T) {
 	}
 }
 
+func TestRunSetStopsBeforeRequestingNewValue(t *testing.T) {
+	for _, tc := range []struct {
+		name, scopeID, scopePath, key, wantOut, wantErr string
+		wantConfirmation                                bool
+	}{
+		{name: "typo", scopeID: "local:current", scopePath: "/current", key: "TYPO", wantErr: "credential not found\n"},
+		{name: "other scope", scopeID: "local:other", scopePath: "/other", key: "FIXTURE_KEY", wantErr: "credential not found\n"},
+		{name: "migration pending", scopeID: "git.example/current", scopePath: "/current", key: "FIXTURE_KEY", wantErr: "run `kenv scope migrate` first\n"},
+		{name: "canceled", scopeID: "local:current", scopePath: "/current", key: "FIXTURE_KEY", wantOut: "set canceled\n", wantConfirmation: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			credential := testCredential("local:current", "current", "/current", "FIXTURE_KEY", "kvn_aaaaaaaaaaaaaaaaaaaa", "fixture-original")
+			createTestVault(t, "fixture-passphrase", []vault.Credential{credential})
+			before, err := vault.ObserveRevision()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out, diagnostic bytes.Buffer
+			confirmed := false
+			defer stubCLIEnv(t, cliStubOptions{
+				stdout:           &out,
+				stderr:           &diagnostic,
+				promptPassphrase: func(string) (string, error) { return "fixture-passphrase", nil },
+				detectScope: func(string) (vault.Scope, error) {
+					return vault.Scope{ID: tc.scopeID, Label: "fixture", Path: tc.scopePath, GitBacked: !strings.HasPrefix(tc.scopeID, "local:")}, nil
+				},
+				confirmScope: func(vault.Scope) (bool, error) { confirmed = true; return false, nil },
+				promptSecret: func(string) (string, error) {
+					t.Fatal("set requested a replacement value")
+					return "", nil
+				},
+			})()
+			code := run([]string{"set", tc.key})
+			if code != 1 || confirmed != tc.wantConfirmation || out.String() != tc.wantOut ||
+				(tc.wantErr == "" && diagnostic.Len() != 0) || !strings.HasSuffix(diagnostic.String(), tc.wantErr) {
+				t.Fatalf("exit=%d confirmed=%t stdout=%q stderr=%q", code, confirmed, &out, &diagnostic)
+			}
+			if after, err := vault.ObserveRevision(); err != nil || after != before {
+				t.Fatalf("set changed the live revision: %v", err)
+			}
+		})
+	}
+}
+
 func TestRunListShowsCurrentScopeMetadata(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	createTestVault(t, "vault-passphrase", []vault.Credential{
@@ -463,10 +508,17 @@ func TestVaultMutationsRejectStaleRevision(t *testing.T) {
 		{"init", runInit},
 		{"passwd", runPassphrase},
 		{"restore", runBackupRestore},
+		{"set", func(_ []string) int { return run([]string{"set", "FIXTURE_KEY"}) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
-			if tc.name != "init" {
+			switch tc.name {
+			case "init":
+			case "set":
+				createTestVault(t, "fixture-passphrase", []vault.Credential{
+					testCredential("local:fixture", "fixture", "/fixture", "FIXTURE_KEY", "kvn_aaaaaaaaaaaaaaaaaaaa", "fixture-original"),
+				})
+			default:
 				createTestVault(t, "fixture-passphrase", nil)
 			}
 			var winner []byte
@@ -490,6 +542,14 @@ func TestVaultMutationsRejectStaleRevision(t *testing.T) {
 				promptBackupSelection: func(snapshots []vault.BackupSnapshot) (vault.BackupSnapshot, error) {
 					commitWhilePrompting()
 					return snapshots[0], nil
+				},
+				detectScope: func(string) (vault.Scope, error) {
+					return vault.Scope{ID: "local:fixture", Label: "fixture", Path: "/fixture"}, nil
+				},
+				confirmScope: func(vault.Scope) (bool, error) { return true, nil },
+				promptSecret: func(string) (string, error) {
+					commitWhilePrompting()
+					return "fixture-replacement", nil
 				},
 			})()
 
@@ -527,6 +587,43 @@ func TestRunAddReturnsPlaceholderAfterBackupFailure(t *testing.T) {
 	live := decryptTestVault(t, "fixture-passphrase")
 	if len(live.Credentials) != 1 || live.Credentials[0].EnvKey != "FIXTURE_KEY" || out.String() != "FIXTURE_KEY="+live.Credentials[0].Placeholder+"\n" {
 		t.Fatalf("stdout = %q, want the saved credential's placeholder", &out)
+	}
+}
+
+func TestRunSetReportsCommitOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		afterReplacement bool
+		wantSecret       string
+	}{
+		{"before replacement", false, "fixture-original"},
+		{"after replacement", true, "fixture-replacement"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			original := testCredential("local:fixture", "fixture", "/fixture", "FIXTURE_KEY", "kvn_aaaaaaaaaaaaaaaaaaaa", "fixture-original")
+			createTestVault(t, "fixture-passphrase", []vault.Credential{original})
+			blockBackupMaintenance(t, tc.afterReplacement)
+
+			var out, diagnostic bytes.Buffer
+			defer stubCLIEnv(t, cliStubOptions{
+				stdout:           &out,
+				stderr:           &diagnostic,
+				promptPassphrase: func(string) (string, error) { return "fixture-passphrase", nil },
+				promptSecret:     func(string) (string, error) { return "fixture-replacement", nil },
+				confirmScope:     func(vault.Scope) (bool, error) { return true, nil },
+				detectScope: func(string) (vault.Scope, error) {
+					return vault.Scope{ID: original.ScopeID, Label: original.ScopeLabel, Path: original.ScopePath}, nil
+				},
+			})()
+			code := run([]string{"set", original.EnvKey})
+			checkCommitOutcome(t, tc.afterReplacement, code, out.String(), diagnostic.String(), "updated FIXTURE_KEY\n")
+			original.Secret = tc.wantSecret
+			live := decryptTestVault(t, "fixture-passphrase")
+			if len(live.Credentials) != 1 || live.Credentials[0] != original {
+				t.Fatal("live credential does not match the commit outcome")
+			}
+		})
 	}
 }
 
@@ -842,6 +939,58 @@ func TestRunPassphraseChangesPassphrase(t *testing.T) {
 	_, err = vault.DecryptVault(ciphertext, "old-passphrase")
 	if err == nil {
 		t.Fatal("vault should not decrypt with old passphrase")
+	}
+}
+
+func TestRestorePrePassphraseSnapshotUsesOriginalPassphrase(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	credential := testCredential("local:fixture", "fixture", "/fixture", "FIXTURE_KEY", "kvn_aaaaaaaaaaaaaaaaaaaa", "fixture-original")
+	const oldPassphrase, newPassphrase = "old-fixture-passphrase", "new-fixture-passphrase"
+	createTestVault(t, oldPassphrase, []vault.Credential{credential})
+
+	var out, diagnostic bytes.Buffer
+	passphrase := oldPassphrase
+	defer stubCLIEnv(t, cliStubOptions{
+		stdout:                &out,
+		stderr:                &diagnostic,
+		promptPassphrase:      func(string) (string, error) { return passphrase, nil },
+		promptPassphraseTwice: func(string, string) (string, error) { return newPassphrase, nil },
+		promptBackupSelection: func(snapshots []vault.BackupSnapshot) (vault.BackupSnapshot, error) {
+			for _, snapshot := range snapshots {
+				if snapshot.Kind == "pre" {
+					return snapshot, nil
+				}
+			}
+			t.Fatal("backup restore did not offer the pre-change snapshot")
+			return vault.BackupSnapshot{}, nil
+		},
+	})()
+	if code := run([]string{"passwd"}); code != 0 || out.String() != "passphrase updated\n" {
+		t.Fatalf("passwd: exit=%d stdout=%q stderr=%q", code, &out, &diagnostic)
+	}
+	before, err := vault.ObserveRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	diagnostic.Reset()
+	passphrase = newPassphrase
+	if code := run([]string{"backup", "restore"}); code != 1 || out.Len() != 0 || !strings.Contains(diagnostic.String(), "vault unlock failed") {
+		t.Fatalf("restore with new passphrase: exit=%d stdout=%q stderr=%q", code, &out, &diagnostic)
+	}
+	if after, err := vault.ObserveRevision(); err != nil || after != before {
+		t.Fatalf("failed restore changed the live revision: %v", err)
+	}
+
+	out.Reset()
+	diagnostic.Reset()
+	passphrase = oldPassphrase
+	if code := run([]string{"backup", "restore"}); code != 0 || !strings.HasPrefix(out.String(), "restored ") || diagnostic.Len() != 0 {
+		t.Fatalf("restore with original passphrase: exit=%d stdout=%q stderr=%q", code, &out, &diagnostic)
+	}
+	live := decryptTestVault(t, oldPassphrase)
+	if len(live.Credentials) != 1 || live.Credentials[0] != credential {
+		t.Fatal("restored snapshot did not preserve the original credential")
 	}
 }
 
